@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Absensi Karyawan</title>
+  <style>
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { background: #f3f4f6; margin: 0; padding: 16px; display: flex; justify-content: center; }
+    .card { background: #fff; width: 100%; max-width: 420px; border-radius: 16px; padding: 20px; box-shadow: 0 4px 12px rgba(0,0,0,0.08); }
+    h2 { margin: 0 0 4px; font-size: 20px; color: #111827; text-align: center; }
+    .clock { text-align: center; color: #4b5563; font-size: 14px; margin-bottom: 16px; }
+    label { display: block; font-size: 13px; font-weight: 600; color: #374151; margin: 12px 0 4px; }
+    input, select { width: 100%; padding: 10px 12px; border: 1px solid #d1d5db; border-radius: 8px; font-size: 14px; }
+    .camera-box { position: relative; width: 100%; border-radius: 12px; overflow: hidden; background: #111; margin-top: 8px; aspect-ratio: 3/4; }
+    video, canvas, img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .hidden { display: none; }
+    .btn { width: 100%; padding: 12px; border: none; border-radius: 8px; font-size: 15px; font-weight: 600; cursor: pointer; margin-top: 10px; }
+    .btn-cam { background: #374151; color: #fff; }
+    .btn-submit { background: #2563eb; color: #fff; }
+    .btn-submit:disabled { background: #93c5fd; cursor: not-allowed; }
+    .gps-info { font-size: 12px; color: #059669; background: #ecfdf5; padding: 8px 10px; border-radius: 8px; margin-top: 10px; }
+    .gps-error { color: #dc2626; background: #fef2f2; }
+    .gps-info a { color: inherit; font-weight: 600; }
+    .btn:disabled { opacity: 0.6; cursor: not-allowed; }
+    #statusMsg { margin-top: 12px; text-align: center; font-size: 14px; font-weight: 500; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Form Absensi</h2>
+    <div class="clock" id="liveClock">Memuat waktu...</div>
+
+    <label for="nama">Nama Karyawan</label>
+    <input type="text" id="nama" placeholder="Masukkan nama lengkap" required />
+
+    <label for="jenis">Jenis Absen</label>
+    <select id="jenis">
+      <option value="Clock-In">Clock-In (Masuk)</option>
+      <option value="Clock-Out">Clock-Out (Pulang)</option>
+    </select>
+
+    <label for="statusKerja">Status Kerja</label>
+    <select id="statusKerja">
+      <option value="WFO">WFO (Work From Office)</option>
+      <option value="WFH">WFH (Work From Home)</option>
+      <option value="Sakit">Sakit</option>
+      <option value="Dinas Luar">Dinas Luar</option>
+    </select>
+
+    <label>Foto Selfie</label>
+    <div class="camera-box">
+      <video id="video" autoplay playsinline></video>
+      <canvas id="canvas" class="hidden"></canvas>
+      <img id="preview" class="hidden" alt="Preview Foto" />
+    </div>
+    <button type="button" class="btn btn-cam" id="btnCapture" disabled>Ambil Foto</button>
+    <button type="button" class="btn btn-cam hidden" id="btnRetake">Foto Ulang</button>
+
+    <div id="gpsStatus" class="gps-info">Mengambil titik lokasi GPS...</div>
+    <button type="button" class="btn btn-cam hidden" id="btnGps">Coba Ambil Lokasi Lagi</button>
+
+    <button type="button" class="btn btn-submit" id="btnSubmit" disabled>Kirim Absensi</button>
+    <div id="statusMsg"></div>
+  </div>
+
+  <script>
+    // URL /exec dari deployment Apps Script. Harus satu baris, jangan ada enter di dalam tanda kutip.
+    const SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbweUKhYNcqmGijlISk9Gzbf_gZObJDxFnmVQPhZmQKz6sur7lgZIIafDAO9ejxC7OEr/exec';
+    const ZONA_WAKTU = 'Asia/Jakarta';
+    const LABEL_ZONA = 'WIB';
+
+    let posisi = null;      // posisi GPS terbaru
+    let foto = null;        // { id, dataUrl, waktu, lat, lng, akurasi } dikunci saat foto diambil
+    let kameraSiap = false;
+    let watchId = null;
+
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const preview = document.getElementById('preview');
+    const btnCapture = document.getElementById('btnCapture');
+    const btnRetake = document.getElementById('btnRetake');
+    const btnGps = document.getElementById('btnGps');
+    const btnSubmit = document.getElementById('btnSubmit');
+    const gpsStatus = document.getElementById('gpsStatus');
+    const statusMsg = document.getElementById('statusMsg');
+    const inputNama = document.getElementById('nama');
+    const selectJenis = document.getElementById('jenis');
+    const selectStatus = document.getElementById('statusKerja');
+
+    function tampilPesan(teks, sukses) {
+      statusMsg.innerText = teks;
+      statusMsg.style.color = sukses ? '#059669' : '#dc2626';
+    }
+
+    function formatTanggal(d) {
+      return d.toLocaleDateString('id-ID', {
+        timeZone: ZONA_WAKTU, weekday: 'long', day: 'numeric', month: 'long', year: 'numeric'
+      });
+    }
+
+    function formatJam(d) {
+      return d.toLocaleTimeString('id-ID', {
+        timeZone: ZONA_WAKTU, hour: '2-digit', minute: '2-digit', second: '2-digit'
+      }) + ' ' + LABEL_ZONA;
+    }
+
+    // Jam Real-time
+    function updateJam() {
+      const now = new Date();
+      document.getElementById('liveClock').innerText = `${formatTanggal(now)}, ${formatJam(now)}`;
+    }
+    updateJam();
+    setInterval(updateJam, 1000);
+
+    // Tombol foto baru aktif setelah kamera dan GPS siap, supaya cap di foto selalu lengkap
+    function cekSiap() {
+      btnCapture.disabled = !(kameraSiap && posisi);
+      btnSubmit.disabled = !foto;
+    }
+
+    // Akses Kamera Depan
+    async function startCamera() {
+      try {
+        if (!navigator.mediaDevices) throw new Error('halaman harus dibuka lewat https');
+        video.srcObject = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 960 } },
+          audio: false
+        });
+      } catch (err) {
+        tampilPesan('Gagal mengakses kamera: ' + err.message, false);
+      }
+    }
+    video.addEventListener('loadeddata', () => {
+      kameraSiap = true;
+      cekSiap();
+    });
+
+    // Akses Lokasi GPS
+    function tampilLokasi(p) {
+      gpsStatus.classList.remove('gps-error');
+      gpsStatus.innerText = `Lokasi: ${p.lat}, ${p.lng} (akurasi ±${p.akurasi} m) `;
+      const link = document.createElement('a');
+      link.href = `https://www.google.com/maps?q=${p.lat},${p.lng}`;
+      link.target = '_blank';
+      link.rel = 'noopener';
+      link.innerText = 'Lihat di peta';
+      gpsStatus.appendChild(link);
+    }
+
+    function gagalLokasi(teks) {
+      gpsStatus.innerText = teks;
+      gpsStatus.classList.add('gps-error');
+      btnGps.classList.remove('hidden');
+    }
+
+    function pantauLokasi() {
+      if (!navigator.geolocation) {
+        gagalLokasi('Browser tidak mendukung GPS.');
+        return;
+      }
+      if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+      btnGps.classList.add('hidden');
+      gpsStatus.classList.remove('gps-error');
+      gpsStatus.innerText = 'Mengambil titik lokasi GPS...';
+
+      watchId = navigator.geolocation.watchPosition(
+        (pos) => {
+          posisi = {
+            lat: Number(pos.coords.latitude.toFixed(6)),
+            lng: Number(pos.coords.longitude.toFixed(6)),
+            akurasi: Math.round(pos.coords.accuracy)
+          };
+          btnGps.classList.add('hidden');
+          if (!foto) tampilLokasi(posisi);
+          cekSiap();
+        },
+        (err) => {
+          if (posisi && err.code !== err.PERMISSION_DENIED) return;
+          posisi = null;
+          if (!foto) {
+            gagalLokasi(err.code === err.PERMISSION_DENIED
+              ? 'Izin lokasi ditolak. Aktifkan izin lokasi untuk halaman ini di browser.'
+              : 'Gagal mengambil GPS. Nyalakan lokasi di HP lalu coba lagi.');
+          }
+          cekSiap();
+        },
+        { enableHighAccuracy: true, timeout: 20000, maximumAge: 0 }
+      );
+    }
+    btnGps.addEventListener('click', pantauLokasi);
+
+    // Cap waktu dan lokasi yang menyatu dengan gambar
+    function gambarCap(ctx, w, h, data) {
+      const tinggi = 170;
+      const latar = ctx.createLinearGradient(0, h - tinggi - 50, 0, h);
+      latar.addColorStop(0, 'rgba(0,0,0,0)');
+      latar.addColorStop(0.35, 'rgba(0,0,0,0.6)');
+      latar.addColorStop(1, 'rgba(0,0,0,0.8)');
+      ctx.fillStyle = latar;
+      ctx.fillRect(0, h - tinggi - 50, w, tinggi + 50);
+
+      ctx.fillStyle = '#fff';
+      ctx.textBaseline = 'alphabetic';
+      ctx.font = 'bold 52px sans-serif';
+      ctx.fillText(formatJam(data.waktu), 28, h - 108);
+      ctx.font = '28px sans-serif';
+      ctx.fillText(formatTanggal(data.waktu), 28, h - 66);
+      ctx.fillText(`GPS ${data.lat}, ${data.lng} (±${data.akurasi} m)`, 28, h - 26);
+    }
+
+    // Kamera tertutup atau belum siap menghasilkan gambar hitam
+    function fotoHitam(ctx, w, h) {
+      const px = ctx.getImageData(0, 0, w, h).data;
+      let total = 0;
+      for (let i = 0; i < px.length; i += 4) total += (px[i] + px[i + 1] + px[i + 2]) / 3;
+      return total / (px.length / 4) < 10; // skala 0 sampai 255
+    }
+
+    // Ambil Foto, potong 3:4 sesuai tampilan, lalu kompres
+    btnCapture.addEventListener('click', () => {
+      const w = 720, h = 960;
+      canvas.width = w;
+      canvas.height = h;
+      const skala = Math.max(w / video.videoWidth, h / video.videoHeight);
+      const vw = video.videoWidth * skala, vh = video.videoHeight * skala;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(video, (w - vw) / 2, (h - vh) / 2, vw, vh);
+      if (fotoHitam(ctx, w, h)) {
+        tampilPesan('Fotonya hitam. Buka penutup kamera atau cari tempat yang lebih terang, lalu coba lagi.', false);
+        return;
+      }
+
+      const waktu = new Date();
+      foto = { id: `${waktu.getTime()}-${Math.random().toString(36).slice(2, 10)}`, waktu, ...posisi };
+      gambarCap(ctx, w, h, foto);
+      foto.dataUrl = canvas.toDataURL('image/jpeg', 0.8);
+
+      preview.src = foto.dataUrl;
+      tampilLokasi(foto);
+      statusMsg.innerText = '';
+      video.classList.add('hidden');
+      preview.classList.remove('hidden');
+      btnCapture.classList.add('hidden');
+      btnRetake.classList.remove('hidden');
+      cekSiap();
+    });
+
+    btnRetake.addEventListener('click', () => {
+      foto = null;
+      video.classList.remove('hidden');
+      preview.classList.add('hidden');
+      btnCapture.classList.remove('hidden');
+      btnRetake.classList.add('hidden');
+      if (posisi) tampilLokasi(posisi); else pantauLokasi();
+      cekSiap();
+    });
+
+    function kunciForm(kunci) {
+      [inputNama, selectJenis, selectStatus, btnRetake, btnSubmit].forEach((el) => { el.disabled = kunci; });
+    }
+
+    // Kirim Data ke Google Apps Script
+    btnSubmit.addEventListener('click', async () => {
+      const nama = inputNama.value.trim();
+      if (!nama) {
+        tampilPesan('Isi Nama Karyawan dulu.', false);
+        inputNama.focus();
+        return;
+      }
+
+      kunciForm(true);
+      btnSubmit.innerText = 'Mengirim...';
+      statusMsg.innerText = '';
+
+      try {
+        // Tanpa header Content-Type (jadi text/plain) supaya browser tidak mengirim preflight,
+        // yang tidak didukung Apps Script. Dengan begini balasan server tetap bisa dibaca.
+        const res = await fetch(SCRIPT_URL, {
+          method: 'POST',
+          body: JSON.stringify({
+            id: foto.id,
+            nama: nama,
+            jenis: selectJenis.value,
+            statusKerja: selectStatus.value,
+            lat: foto.lat,
+            lng: foto.lng,
+            akurasi: foto.akurasi,
+            waktuFoto: foto.waktu.toISOString(),
+            photo: foto.dataUrl
+          })
+        });
+
+        let hasil;
+        try {
+          hasil = JSON.parse(await res.text());
+        } catch (e) {
+          throw new Error('balasan server tidak dikenali. Cek kode dan deployment Apps Script.');
+        }
+        if (hasil.ok !== true) {
+          throw new Error(hasil.error || 'kode Apps Script belum versi terbaru.');
+        }
+
+        btnSubmit.innerText = 'Terkirim';
+        btnRetake.classList.add('hidden');
+        tampilPesan('Absensi tersimpan. Muat ulang halaman untuk absen lagi.', true);
+      } catch (err) {
+        const pesan = err instanceof TypeError
+          ? 'server tidak bisa dihubungi. Cek internet, lalu kirim lagi.'
+          : err.message;
+        tampilPesan('Gagal mengirim: ' + pesan, false);
+        kunciForm(false);
+        btnSubmit.innerText = 'Kirim Absensi';
+      }
+    });
+
+    startCamera();
+    pantauLokasi();
+  </script>
+</body>
+</html>
